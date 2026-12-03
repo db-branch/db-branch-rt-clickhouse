@@ -46,6 +46,9 @@ func serverConfig(i *pb.InstanceSpec, maintenance bool) string {
 	b.WriteString("  <default_profile>default</default_profile>\n  <default_database>default</default_database>\n")
 	b.WriteString("  <timezone>UTC</timezone>\n  <mlock_executable>false</mlock_executable>\n")
 	b.WriteString("  <send_crash_reports><enabled>false</enabled></send_crash_reports>\n")
+	// The server makes no outgoing HTTP of its own: an empty list refuses every
+	// host for URL engines, table functions and dictionary sources.
+	b.WriteString("  <remote_url_allow_hosts></remote_url_allow_hosts>\n")
 	if mb := i.GetLimits().GetMemoryMb(); mb > 0 {
 		// The branch's memory setting is a cache budget; the server needs room of its own
 		// (about 140 MiB idle). The unit allows MemoryMB*2+512 MiB.
@@ -60,9 +63,15 @@ func serverConfig(i *pb.InstanceSpec, maintenance bool) string {
 // that reach outside the server (FILE, URL, REMOTE, S3, ...).
 const loginGrants = "GRANT SELECT, INSERT, ALTER, CREATE, DROP, TRUNCATE, OPTIMIZE, SHOW ON *.*"
 
-// usersXML is users.xml: an admin only the node itself can reach, and the
-// logins by the SHA-256 of their passwords, in name order.
-func usersXML(logins map[string]string) string {
+// loginRevokes takes back what CREATE brings along that is not a plain object
+// in the data: a dictionary is created with a source (a query as another user, an
+// HTTP address) that the server runs by itself.
+const loginRevokes = "REVOKE CREATE DICTIONARY ON *.*"
+
+// usersXML is users.xml: an admin with a password (given as its SHA-256) that
+// only the node itself can reach, and the logins by the SHA-256 of their
+// passwords, in name order.
+func usersXML(adminSHA256 string, logins map[string]string) string {
 	names := make([]string, 0, len(logins))
 	for n := range logins {
 		names = append(names, n)
@@ -70,11 +79,11 @@ func usersXML(logins map[string]string) string {
 	sort.Strings(names)
 	var b strings.Builder
 	b.WriteString("<clickhouse>\n  <profiles><default/></profiles>\n  <quotas><default/></quotas>\n  <users>\n")
-	b.WriteString("    <admin><password></password><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota><access_management>1</access_management></admin>\n")
+	fmt.Fprintf(&b, "    <admin><password_sha256_hex>%s</password_sha256_hex><networks><ip>127.0.0.1</ip><ip>::1</ip></networks><profile>default</profile><quota>default</quota><access_management>1</access_management></admin>\n", esc(adminSHA256))
 	for _, n := range names {
 		name := esc(n)
-		fmt.Fprintf(&b, "    <%s><password_sha256_hex>%s</password_sha256_hex><networks><ip>::/0</ip></networks><profile>default</profile><quota>default</quota><grants><query>%s</query></grants></%s>\n",
-			name, esc(logins[n]), loginGrants, name)
+		fmt.Fprintf(&b, "    <%s><password_sha256_hex>%s</password_sha256_hex><networks><ip>::/0</ip></networks><profile>default</profile><quota>default</quota><grants><query>%s</query><query>%s</query></grants></%s>\n",
+			name, esc(logins[n]), loginGrants, loginRevokes, name)
 	}
 	b.WriteString("  </users>\n</clickhouse>\n")
 	return b.String()
@@ -184,6 +193,7 @@ func splitStatements(sql string) []string {
 type freezeState struct {
 	Host          string `json:"host,omitempty"`
 	Port          int32  `json:"port,omitempty"`
+	StateDir      string `json:"state_dir,omitempty"`
 	StoppedMerges bool   `json:"stopped_merges"`
 	StoppedMoves  bool   `json:"stopped_moves"`
 }

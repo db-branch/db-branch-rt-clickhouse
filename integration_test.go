@@ -143,6 +143,90 @@ func TestRealClickHouse_モジュールの契約どおりに起動し操作で�
 		t.Error("a wrong password must be refused")
 	}
 
+	// The login cannot make the server act as admin or reach out for it. Each of
+	// these used to work, or is a neighbouring way to the same thing.
+	httpPort := inst.Ports["http"]
+	for _, sql := range []string{
+		"CREATE DICTIONARY d.dq (x UInt32) PRIMARY KEY x SOURCE(CLICKHOUSE(user 'admin' query 'SELECT 1 AS x')) LAYOUT(FLAT()) LIFETIME(0)",
+		"CREATE DICTIONARY d.dh (x String) PRIMARY KEY x SOURCE(HTTP(url 'http://127.0.0.1:" + fmt.Sprint(httpPort) + "/?user=admin&query=SELECT%201' format 'TabSeparated')) LAYOUT(FLAT()) LIFETIME(0)",
+		"CREATE DICTIONARY d.dx (x String) PRIMARY KEY x SOURCE(HTTP(url 'http://169.254.169.254/latest/meta-data/' format 'TabSeparated')) LAYOUT(FLAT()) LIFETIME(0)",
+		"CREATE DICTIONARY d.df (x String) PRIMARY KEY x SOURCE(FILE(path '/etc/passwd' format 'TabSeparated')) LAYOUT(FLAT()) LIFETIME(0)",
+		"CREATE DICTIONARY d.de (x String) PRIMARY KEY x SOURCE(EXECUTABLE(command 'id' format 'TabSeparated')) LAYOUT(FLAT()) LIFETIME(0)",
+		"CREATE DICTIONARY d.dd (x UInt32) PRIMARY KEY x SOURCE(CLICKHOUSE(table 't' db 'd')) LAYOUT(FLAT()) LIFETIME(0)",
+		"SELECT * FROM remote('127.0.0.1:" + fmt.Sprint(httpPort) + "', system.one)",
+		"SELECT * FROM s3('http://127.0.0.1:1/x', 'CSV')",
+		"CREATE TABLE d.eu (l String) ENGINE = URL('http://127.0.0.1:1/', 'LineAsString')",
+		"CREATE TABLE d.ef (l String) ENGINE = File(LineAsString)",
+		"CREATE VIEW d.vd DEFINER = admin SQL SECURITY DEFINER AS SELECT 1",
+		"CREATE MATERIALIZED VIEW d.mvd TO d.t DEFINER = admin SQL SECURITY DEFINER AS SELECT x FROM d.t",
+		"EXECUTE AS admin SELECT currentUser()",
+		"CREATE USER x IDENTIFIED BY 'y'",
+		"GRANT ALL ON *.* TO app",
+	} {
+		if _, err := q("app", "Pw0123456789", sql); err == nil {
+			t.Errorf("the login must not be able to run: %s", sql)
+		}
+	}
+	// What a branch is for still works.
+	for _, sql := range []string{
+		"CREATE TABLE d.u (a UInt32, b String) ENGINE = MergeTree ORDER BY a",
+		"INSERT INTO d.u VALUES (1, 'x')",
+		"ALTER TABLE d.u ADD COLUMN c UInt8 DEFAULT 7",
+		"ALTER TABLE d.u UPDATE b = 'y' WHERE a = 1 SETTINGS mutations_sync = 2",
+		"CREATE VIEW d.vu AS SELECT a, c FROM d.u",
+		"CREATE MATERIALIZED VIEW d.mu ENGINE = MergeTree ORDER BY a AS SELECT a FROM d.u",
+		"OPTIMIZE TABLE d.u FINAL",
+		"SELECT a, c FROM d.vu",
+		"TRUNCATE TABLE d.u",
+		"DROP VIEW d.mu",
+		"DROP TABLE d.u",
+	} {
+		if _, err := q("app", "Pw0123456789", sql); err != nil {
+			t.Errorf("the login must be able to run %q: %v", sql, err)
+		}
+	}
+	// The admin has a password: the old empty one, and no password, are refused;
+	// the module's own password works.
+	adminPW, err := os.ReadFile(filepath.Join(inst.StateDir, adminSecretFile))
+	must("read admin secret", err)
+	adminHTTP := func(user, pw string) int {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/", httpPort), strings.NewReader("SELECT 1"))
+		if user != "" {
+			req.SetBasicAuth(user, pw)
+		}
+		// no keep-alive: ClickHouse waits for open connections when it is stopped
+		resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+		must("admin request", err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if c := adminHTTP("admin", ""); c == http.StatusOK {
+		t.Error("admin with an empty password must be refused")
+	}
+	if c := adminHTTP("", ""); c == http.StatusOK { // the default user does not exist either
+		t.Error("a request without credentials must be refused")
+	}
+	if c := adminHTTP("admin", "wrong"); c == http.StatusOK {
+		t.Error("admin with a wrong password must be refused")
+	}
+	if c := adminHTTP("admin", strings.TrimSpace(string(adminPW))); c != http.StatusOK {
+		t.Errorf("admin with its password: status %d", c)
+	}
+	for _, f := range []string{"users.xml", "logins.json", adminSecretFile} {
+		fi, err := os.Stat(filepath.Join(inst.StateDir, f))
+		must("stat "+f, err)
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %04o, want 0600", f, fi.Mode().Perm())
+		}
+	}
+	// The module's own admin queries work (a live freeze, as the core takes it).
+	tok, err := rt.PreFreeze(ctx, req)
+	must("PreFreeze", err)
+	_, err = rt.PostFreeze(ctx, &pb.PostFreezeRequest{Token: tok})
+	must("PostFreeze from the token alone", err)
+
 	stop(syscall.SIGTERM)
 	_, err = rt.VerifyCleanShutdown(ctx, req)
 	must("VerifyCleanShutdown after SIGTERM", err)
@@ -348,9 +432,11 @@ func TestRealClickHouse_ダンプとロードで複数型やビューを含め�
 	// External-engine table on source must abort DumpSource with table & engine in the error and leave no file behind.
 	adminReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		fmt.Sprintf("http://127.0.0.1:%d/", src.inst.Ports["http"]),
-		strings.NewReader("CREATE TABLE shop.ext_url (line String) ENGINE = URL('http://127.0.0.1:1/', 'LineAsString')"))
+		strings.NewReader("CREATE TABLE shop.ext_file (line String) ENGINE = File(LineAsString)"))
 	must("new admin request", err)
-	adminReq.SetBasicAuth("admin", "")
+	srcSecret, err := os.ReadFile(filepath.Join(src.inst.StateDir, adminSecretFile))
+	must("read admin secret", err)
+	adminReq.SetBasicAuth("admin", strings.TrimSpace(string(srcSecret)))
 	adminResp, err := http.DefaultClient.Do(adminReq)
 	must("create external table", err)
 	adminBody, _ := io.ReadAll(adminResp.Body)
@@ -371,7 +457,7 @@ func TestRealClickHouse_ダンプとロードで複数型やビューを含め�
 	if err == nil {
 		t.Fatal("DumpSource must reject a database containing an external-engine table")
 	}
-	if !strings.Contains(err.Error(), "shop.ext_url") || !strings.Contains(err.Error(), "URL") {
+	if !strings.Contains(err.Error(), "shop.ext_file") || !strings.Contains(err.Error(), "File") {
 		t.Fatalf("rejection error must name table and engine, got: %v", err)
 	}
 	if _, statErr := os.Stat(rejectedPath); statErr == nil {

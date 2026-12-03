@@ -29,6 +29,14 @@ ClickHouse** (systemd unit `db-branch-rt@<instance>.service`), so the module nev
 | runtime | `/var/lib/db-branch/runtimes/clickhouse/<version>/clickhouse` |
 | stop | `KillMode=mixed`: `clickhouse server` is a watchdog and a server, and a SIGTERM to both makes the server skip its clean shutdown |
 
+### Access
+
+Each instance's ClickHouse `admin` (reachable from the node only) has a random password, kept in `admin.secret` in
+the state directory (0600); `AdminAccess` hands it to db-branch as `CLICKHOUSE_PASSWORD`. A branch's login can read
+and change data and objects, but cannot create dictionaries or use URL/FILE/REMOTE/S3 sources, and the server
+allows no outgoing hosts (`remote_url_allow_hosts` is empty). Dictionaries created by a login with an earlier
+version stay in the instance: review them with `SELECT database, name, source FROM system.dictionaries`.
+
 ### Source dump (`DumpSource` / `Load`) limitations
 
 - **Plaintext HTTP only**: Because `RefreshSource` currently carries no TLS settings, `DumpSource` connects to the source ClickHouse server over plaintext HTTP (Basic Auth, no redirects). Use it only over a closed network such as a VPN or private VPC.
