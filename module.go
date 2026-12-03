@@ -126,10 +126,28 @@ func (m *module) Initialize(_ context.Context, r *pb.InstanceRequest) (*pb.Empty
 }
 
 // PrepareClone removes what ties a copy to its source: the status file a
-// running server keeps (it holds the PID).
+// running server keeps (it holds the PID), and the admin password (the copy
+// of the state directory carries the source's; the clone gets its own, which
+// PrepareStart writes into users.xml).
 func (m *module) PrepareClone(_ context.Context, r *pb.InstanceRequest) (*pb.Empty, error) {
+	if r.Instance.GetStateDir() == "" {
+		return nil, status.Error(codes.InvalidArgument, "no state directory")
+	}
 	_ = os.Remove(filepath.Join(r.Instance.DataDir, "status"))
+	if _, err := rotateAdminSecret(r.Instance.StateDir); err != nil {
+		return nil, internal(err)
+	}
 	return ok()
+}
+
+// writeUsers writes users.xml (and tightens logins.json) from the admin secret,
+// making the secret when the instance has none.
+func writeUsers(stateDir string, logins map[string]string) error {
+	pw, err := ensureAdminSecret(stateDir)
+	if err != nil {
+		return err
+	}
+	return writeAtomicMode(filepath.Join(stateDir, "users.xml"), usersXML(hashPassword(pw), logins), 0o600)
 }
 
 func (m *module) PrepareStart(_ context.Context, r *pb.InstanceRequest) (*pb.LaunchPlan, error) {
@@ -144,7 +162,11 @@ func (m *module) PrepareStart(_ context.Context, r *pb.InstanceRequest) (*pb.Lau
 	if err != nil {
 		return nil, internal(err)
 	}
-	if err := writeAtomic(filepath.Join(i.StateDir, "users.xml"), usersXML(logins)); err != nil {
+	if err := writeUsers(i.StateDir, logins); err != nil {
+		return nil, internal(err)
+	}
+	// logins.json holds the logins' password digests: tighten one written with the old mode.
+	if err := os.Chmod(filepath.Join(i.StateDir, "logins.json"), 0o600); err != nil && !os.IsNotExist(err) {
 		return nil, internal(err)
 	}
 	cfg := filepath.Join(i.StateDir, "config.xml")
@@ -196,7 +218,7 @@ func (m *module) VerifyCleanShutdown(_ context.Context, r *pb.InstanceRequest) (
 }
 
 func (m *module) RemoveInstance(_ context.Context, r *pb.InstanceRequest) (*pb.Empty, error) {
-	for _, f := range []string{"config.xml", "users.xml", "logins.json", "clickhouse-server.log", "clickhouse-server.err.log"} {
+	for _, f := range []string{"config.xml", "users.xml", "logins.json", adminSecretFile, "clickhouse-server.log", "clickhouse-server.err.log"} {
 		_ = os.Remove(filepath.Join(r.Instance.StateDir, f))
 	}
 	return ok()
@@ -213,7 +235,7 @@ func (m *module) CreateUser(_ context.Context, r *pb.CreateUserRequest) (*pb.Emp
 	if err := writeLogins(r.Instance.StateDir, logins); err != nil {
 		return nil, internal(err)
 	}
-	if err := writeAtomic(filepath.Join(r.Instance.StateDir, "users.xml"), usersXML(logins)); err != nil {
+	if err := writeUsers(r.Instance.StateDir, logins); err != nil {
 		return nil, internal(err)
 	}
 	return ok()
@@ -231,9 +253,15 @@ func (m *module) ExecAs(ctx context.Context, r *pb.ExecAsRequest) (*pb.Empty, er
 
 func (m *module) AdminAccess(_ context.Context, r *pb.InstanceRequest) (*pb.AdminAccessInfo, error) {
 	i := r.Instance
+	pw, err := readAdminSecret(i.StateDir)
+	if err != nil {
+		return nil, internal(err)
+	}
 	return &pb.AdminAccessInfo{
 		Engine: "clickhouse", Host: "127.0.0.1", Port: i.Ports["http"], User: "admin",
 		BinDir: i.RuntimeDir, LibDir: i.RuntimeDir,
+		// clickhouse-client reads these.
+		Env:       map[string]string{"CLICKHOUSE_USER": "admin", "CLICKHOUSE_PASSWORD": pw},
 		Endpoints: map[string]*pb.Endpoint{"http": {Host: "127.0.0.1", Port: i.Ports["http"]}},
 	}, nil
 }
@@ -312,7 +340,11 @@ func adminHost(i *pb.InstanceSpec) string {
 }
 
 func (m *module) runAdmin(ctx context.Context, i *pb.InstanceSpec, sql string) ([]byte, error) {
-	return m.run(ctx, i, adminHost(i), "admin", "", sql, 0)
+	pw, err := readAdminSecret(i.GetStateDir())
+	if err != nil {
+		return nil, internal(err)
+	}
+	return m.run(ctx, i, adminHost(i), "admin", pw, sql, 0)
 }
 
 func (m *module) resumeBackground(ctx context.Context, i *pb.InstanceSpec) error {
@@ -377,6 +409,7 @@ func (m *module) PreFreeze(ctx context.Context, r *pb.InstanceRequest) (*pb.Free
 			return &pb.FreezeToken{
 				Data: encodeFreezeToken(freezeState{
 					Host:          adminHost(i),
+					StateDir:      i.StateDir,
 					Port:          i.Ports["http"],
 					StoppedMerges: true,
 					StoppedMoves:  true,
@@ -407,7 +440,7 @@ func (m *module) PostFreeze(ctx context.Context, r *pb.PostFreezeRequest) (*pb.E
 	i := r.GetInstance()
 	if i == nil || i.Ports["http"] == 0 {
 		if st, ok := decodeFreezeToken(r.GetToken().GetData()); ok && st.Port != 0 {
-			i = &pb.InstanceSpec{Bind: st.Host, Ports: map[string]int32{"http": st.Port}}
+			i = &pb.InstanceSpec{Bind: st.Host, StateDir: st.StateDir, Ports: map[string]int32{"http": st.Port}}
 		} else {
 			return nil, status.Error(codes.InvalidArgument, "no http port was allocated")
 		}
@@ -876,7 +909,7 @@ func dumpWriteError(err error, password string) error {
 	return status.Error(codes.Internal, msg)
 }
 
-func (m *module) execAdminStream(ctx context.Context, client *http.Client, targetBase, sql string, body io.Reader) error {
+func (m *module) execAdminStream(ctx context.Context, client *http.Client, targetBase, adminPassword, sql string, body io.Reader) error {
 	var req *http.Request
 	var err error
 	if body != nil {
@@ -887,7 +920,7 @@ func (m *module) execAdminStream(ctx context.Context, client *http.Client, targe
 	if err != nil {
 		return internal(err)
 	}
-	req.SetBasicAuth("admin", "")
+	req.SetBasicAuth("admin", adminPassword)
 	resp, err := client.Do(req)
 	if err != nil {
 		return status.Error(codes.Unavailable, err.Error())
@@ -929,15 +962,19 @@ func (m *module) Load(ctx context.Context, r *pb.LoadRequest) (*pb.Empty, error)
 	client, closeIdle := m.streamHTTPClient()
 	defer closeIdle()
 	targetBase := "http://" + net.JoinHostPort(adminHost(i), strconv.Itoa(int(i.Ports["http"])))
+	adminPW, err := readAdminSecret(i.StateDir)
+	if err != nil {
+		return nil, internal(err)
+	}
 
 	for _, db := range hdr.Databases {
 		qdb := "`" + db + "`" // validated by ReadHeader
 		if db != "default" {
-			if err := m.execAdminStream(ctx, client, targetBase, "DROP DATABASE IF EXISTS "+qdb+" SYNC", nil); err != nil {
+			if err := m.execAdminStream(ctx, client, targetBase, adminPW, "DROP DATABASE IF EXISTS "+qdb+" SYNC", nil); err != nil {
 				return nil, status.Errorf(codes.Internal, "load database %s (DROP DATABASE): %v", db, err)
 			}
 		}
-		if err := m.execAdminStream(ctx, client, targetBase, "CREATE DATABASE IF NOT EXISTS "+qdb, nil); err != nil {
+		if err := m.execAdminStream(ctx, client, targetBase, adminPW, "CREATE DATABASE IF NOT EXISTS "+qdb, nil); err != nil {
 			return nil, status.Errorf(codes.Internal, "load database %s (CREATE DATABASE): %v", db, err)
 		}
 	}
@@ -958,11 +995,11 @@ func (m *module) Load(ctx context.Context, r *pb.LoadRequest) (*pb.Empty, error)
 			if meta.Engine == "View" || meta.Engine == "MaterializedView" {
 				dropStmt = "DROP VIEW IF EXISTS " + qdb + "." + qt
 			}
-			if err := m.execAdminStream(ctx, client, targetBase, dropStmt, nil); err != nil {
+			if err := m.execAdminStream(ctx, client, targetBase, adminPW, dropStmt, nil); err != nil {
 				return nil, status.Errorf(codes.Internal, "load table %s.%s (DROP): %v", meta.Database, meta.Name, err)
 			}
 		}
-		if err := m.execAdminStream(ctx, client, targetBase, ddl, nil); err != nil {
+		if err := m.execAdminStream(ctx, client, targetBase, adminPW, ddl, nil); err != nil {
 			return nil, status.Errorf(codes.Internal, "load table %s.%s (DDL): %v", meta.Database, meta.Name, err)
 		}
 		if !meta.HasData {
@@ -976,7 +1013,7 @@ func (m *module) Load(ctx context.Context, r *pb.LoadRequest) (*pb.Empty, error)
 			continue
 		}
 		insertSQL := "INSERT INTO " + qdb + "." + qt + " FORMAT Native"
-		if err := m.execAdminStream(ctx, client, targetBase, insertSQL, data); err != nil {
+		if err := m.execAdminStream(ctx, client, targetBase, adminPW, insertSQL, data); err != nil {
 			return nil, status.Errorf(codes.Internal, "load table %s.%s (data): %v", meta.Database, meta.Name, err)
 		}
 		if derr := data.Err(); derr != nil {
@@ -1007,12 +1044,28 @@ func readLogins(stateDir string) (map[string]string, error) {
 
 func writeLogins(stateDir string, logins map[string]string) error {
 	b, _ := json.Marshal(logins)
-	return writeAtomic(filepath.Join(stateDir, "logins.json"), string(b))
+	return writeAtomicMode(filepath.Join(stateDir, "logins.json"), string(b), 0o600)
 }
 
-func writeAtomic(path, content string) error {
+func writeAtomic(path, content string) error { return writeAtomicMode(path, content, 0o640) }
+
+// writeAtomicMode writes through a temporary file that has the mode from the
+// start (a file left by an earlier run is tightened too).
+func writeAtomicMode(path, content string, perm os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o640); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

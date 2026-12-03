@@ -82,11 +82,14 @@ func TestServerConfig_XMLに効く文字を含むパスは拒否される前に�
 }
 
 func TestUsersXML_管理者はローカルだけでログインは権限を絞る(t *testing.T) {
-	x := usersXML(map[string]string{"app": "abc123"})
+	x := usersXML(hashPassword("adminpw"), map[string]string{"app": "abc123"})
 	wellFormed(t, x)
 	admin := x[strings.Index(x, "<admin>"):strings.Index(x, "</admin>")]
 	if !strings.Contains(admin, "<ip>127.0.0.1</ip>") || strings.Contains(admin, "::/0") {
 		t.Errorf("admin must be local only:\n%s", admin)
+	}
+	if !strings.Contains(admin, "<password_sha256_hex>"+hashPassword("adminpw")+"</password_sha256_hex>") {
+		t.Errorf("admin must have a password digest:\n%s", admin)
 	}
 	app := x[strings.Index(x, "<app>"):strings.Index(x, "</app>")]
 	if !strings.Contains(app, "<password_sha256_hex>abc123</password_sha256_hex>") {
@@ -100,14 +103,38 @@ func TestUsersXML_管理者はローカルだけでログインは権限を絞�
 	if !strings.Contains(app, "GRANT SELECT, INSERT, ALTER, CREATE, DROP, TRUNCATE, OPTIMIZE, SHOW ON *.*") {
 		t.Errorf("grants:\n%s", app)
 	}
+	if !strings.Contains(app, "<query>REVOKE CREATE DICTIONARY ON *.*</query>") {
+		t.Errorf("the login must not create dictionaries:\n%s", app)
+	}
+}
+
+func TestUsersXML_管理者に空のパスワードを置かない(t *testing.T) {
+	x := usersXML(hashPassword("adminpw"), nil)
+	wellFormed(t, x)
+	admin := x[strings.Index(x, "<admin>"):strings.Index(x, "</admin>")]
+	for _, bad := range []string{"<password></password>", "<password/>", "<no_password", "<password>"} {
+		if strings.Contains(admin, bad) {
+			t.Errorf("admin must have only a digest, found %s:\n%s", bad, admin)
+		}
+	}
+	if strings.Contains(x, "adminpw") {
+		t.Errorf("the admin password must not appear in the clear:\n%s", x)
+	}
+}
+
+func TestServerConfig_サーバーからの外向きHTTPを塞ぐ(t *testing.T) {
+	c := serverConfig(inst(), false)
+	if !strings.Contains(c, "<remote_url_allow_hosts></remote_url_allow_hosts>") {
+		t.Errorf("remote_url_allow_hosts must be present and empty:\n%s", c)
+	}
 }
 
 func TestUsersXML_ログインの順序は固定で名前はエスケープされる(t *testing.T) {
-	a := usersXML(map[string]string{"b": "2", "a": "1"})
+	a := usersXML(hashPassword("adminpw"), map[string]string{"b": "2", "a": "1"})
 	if strings.Index(a, "<a>") > strings.Index(a, "<b>") {
 		t.Fatal("logins must be in name order so the file is stable")
 	}
-	if x := usersXML(map[string]string{"x><evil/": "1"}); strings.Contains(x, "<evil/>") {
+	if x := usersXML(hashPassword("adminpw"), map[string]string{"x><evil/": "1"}); strings.Contains(x, "<evil/>") {
 		t.Fatalf("name injected: %s", x)
 	}
 }
@@ -289,7 +316,7 @@ func TestParseCounts_JSONCompactから件数を読み取り不正な応答は拒
 }
 
 func TestFreezeToken_凍結状態を往復でき空や壊れたトークンはfalseを返す(t *testing.T) {
-	want := freezeState{Host: "127.0.0.1", Port: 18123, StoppedMerges: true, StoppedMoves: true}
+	want := freezeState{Host: "127.0.0.1", Port: 18123, StateDir: "/var/lib/db-branch/instances/x", StoppedMerges: true, StoppedMoves: true}
 	tok := encodeFreezeToken(want)
 	got, ok := decodeFreezeToken(tok)
 	if !ok || got != want {

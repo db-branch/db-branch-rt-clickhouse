@@ -40,6 +40,16 @@ func instanceFor(t *testing.T, srv *httptest.Server) *pb.InstanceSpec {
 	return i
 }
 
+// withAdminSecret gives the instance the admin secret PrepareStart would have made.
+func withAdminSecret(t *testing.T, i *pb.InstanceSpec) string {
+	t.Helper()
+	pw, err := ensureAdminSecret(i.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pw
+}
+
 func cloneInstance(i *pb.InstanceSpec) *pb.InstanceSpec {
 	ports := make(map[string]int32, len(i.Ports))
 	for k, v := range i.Ports {
@@ -350,9 +360,10 @@ func TestPreFreeze_管理者資格でフラッシュと停止を行いマージ�
 	var mu sync.Mutex
 	var stmts []string
 	mergesChecks := 0
+	var adminPW string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if !ok || u != "admin" || p != "" {
+		if !ok || u != "admin" || p != adminPW {
 			t.Errorf("expected admin credentials, got %q/%q (ok=%v)", u, p, ok)
 		}
 		b, _ := io.ReadAll(r.Body)
@@ -374,6 +385,7 @@ func TestPreFreeze_管理者資格でフラッシュと停止を行いマージ�
 	}))
 	defer srv.Close()
 	i := instanceFor(t, srv)
+	adminPW = withAdminSecret(t, i)
 
 	tok, err := m.PreFreeze(context.Background(), &pb.InstanceRequest{Instance: i})
 	if err != nil {
@@ -522,9 +534,10 @@ func TestPostFreeze_トークン有無によらずマージと移動を再開し
 	m := newModule()
 	var stmts []string
 	failMoves := false
+	var adminPW string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if !ok || u != "admin" || p != "" {
+		if !ok || u != "admin" || p != adminPW {
 			t.Errorf("expected admin credentials, got %q/%q (ok=%v)", u, p, ok)
 		}
 		b, _ := io.ReadAll(r.Body)
@@ -537,7 +550,8 @@ func TestPostFreeze_トークン有無によらずマージと移動を再開し
 	}))
 	defer srv.Close()
 	i := instanceFor(t, srv)
-	tok := &pb.FreezeToken{Data: encodeFreezeToken(freezeState{Host: "127.0.0.1", Port: i.Ports["http"], StoppedMerges: true, StoppedMoves: true})}
+	adminPW = withAdminSecret(t, i)
+	tok := &pb.FreezeToken{Data: encodeFreezeToken(freezeState{Host: "127.0.0.1", Port: i.Ports["http"], StateDir: i.StateDir, StoppedMerges: true, StoppedMoves: true})}
 
 	// 2 回呼んでも冪等に成功する
 	for n := 0; n < 2; n++ {
@@ -618,9 +632,10 @@ func TestCheckUpgradePath_新しい版だけ許可し同じ版や古い版や不
 func TestCheckUpgrade_導入済みランタイムとデータディレクトリと稼働中サーバーを副作用なく確認する(t *testing.T) {
 	m := newModule()
 	var seenSQL []string
+	var adminPW string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if !ok || u != "admin" || p != "" {
+		if !ok || u != "admin" || p != adminPW {
 			t.Errorf("CheckUpgrade must query as admin, got %q/%q (ok=%v)", u, p, ok)
 		}
 		b, _ := io.ReadAll(r.Body)
@@ -646,6 +661,7 @@ func TestCheckUpgrade_導入済みランタイムとデータディレクトリ�
 	installFakeCH("26.4.1.1")
 
 	i := instanceFor(t, srv)
+	adminPW = withAdminSecret(t, i)
 	i.Version = "25.8.1.1"
 	i.RuntimeDir = fromDir
 
@@ -676,8 +692,10 @@ func TestCheckUpgrade_導入済みランタイムとデータディレクトリ�
 	// 副作用なし: StateDir も DataDir も変更されていない
 	for _, dir := range []string{i.StateDir, i.DataDir} {
 		entries, _ := os.ReadDir(dir)
-		if len(entries) != 0 {
-			t.Fatalf("CheckUpgrade must have no side effects in %s, found %v", dir, entries)
+		for _, e := range entries {
+			if e.Name() != adminSecretFile { // the secret was made by the test setup
+				t.Fatalf("CheckUpgrade must have no side effects in %s, found %v", dir, entries)
+			}
 		}
 	}
 
@@ -915,6 +933,7 @@ func TestDumpSourceとLoad_ソースから読み取り専用で0600ダンプを�
 	}
 
 	var srcSQLs []string
+	var adminPW string
 	srcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
 		if !ok || u != "srcuser" || p != "srcsecret" {
@@ -994,7 +1013,7 @@ func TestDumpSourceとLoad_ソースから読み取り専用で0600ダンプを�
 	inserts := map[string][]byte{}
 	dstSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if !ok || u != "admin" || p != "" {
+		if !ok || u != "admin" || p != adminPW {
 			t.Errorf("Load must authenticate as admin, got %q/%q (ok=%v)", u, p, ok)
 		}
 		if q := r.URL.Query().Get("query"); q != "" {
@@ -1009,6 +1028,7 @@ func TestDumpSourceとLoad_ソースから読み取り専用で0600ダンプを�
 	defer dstSrv.Close()
 
 	dstInst := instanceFor(t, dstSrv)
+	adminPW = withAdminSecret(t, dstInst)
 	if _, err := m.Load(context.Background(), &pb.LoadRequest{Instance: dstInst, DumpPath: dumpPath}); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
