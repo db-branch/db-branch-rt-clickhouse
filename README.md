@@ -112,7 +112,23 @@ Release archives bundle `<key_id>.pub` (base64-encoded raw 32-byte Ed25519 publi
 
 ## Release
 
-### 1. Generate a signing key pair (OpenSSL 3+)
+### Recommended: Automated GitHub Actions release (tag push)
+
+Pushing a SemVer tag `v<version>` (for example `v0.3.0`) on `main` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+```bash
+git tag v<version> main
+git push origin v<version>
+```
+
+1. The `verify` job checks that the tag is a valid `vMAJOR.MINOR.PATCH` SemVer on `origin/main` (matching any pinned version in `Makefile` / `packaging/nfpm.yaml`) and runs `make build`, `make test`, and `go vet -tags integration ./...`.
+2. The `release` job runs in the `release` GitHub environment (restricted to `v*` tags), reads `RUNTIME_SIGNING_KEY`, verifies its derived public key fingerprint against [`packaging/runtime-signing-key.sha256`](packaging/runtime-signing-key.sha256) (`db-branch-rt-2026-1`), runs `make release VERSION=<version> SIGNING_KEY=... SIGNING_KEY_ID=db-branch-rt-2026-1`, removes the temporary key file, and creates the GitHub Release `v<version> (beta)` with the `amd64`/`arm64` `.tar.gz` archives and `SHA256SUMS` (using the matching section from `CHANGELOG.md` if present, or a standard release note).
+
+### Fallback: Local release build (`make release` / `make deb`)
+
+Running `make release` locally is kept as a fallback (for example, offline verification or manual recovery).
+
+#### 1. Generate a signing key pair (OpenSSL 3+)
 
 Create an Ed25519 private key **outside the repository** (never commit private keys to git; `*.pem` and `*.key` are gitignored as a safeguard). On macOS, use OpenSSL 3+ (e.g. `/opt/homebrew/bin/openssl`), not LibreSSL:
 
@@ -122,9 +138,9 @@ chmod 600 /path/to/release-key.pem
 openssl pkey -in /path/to/release-key.pem -pubout -outform DER | tail -c 32 | base64 > <key_id>.pub
 ```
 
-`key_id` must match `^[A-Za-z0-9._-]{1,64}$` (without a leading `.` or `..`, for example `db-branch-2026`).
+`key_id` must match `^[A-Za-z0-9._-]{1,64}$` (without a leading `.` or `..`, for example `db-branch-rt-2026-1`).
 
-### 2. Build signed GitHub Release archives (no `.deb` required)
+#### 2. Build signed GitHub Release archives (no `.deb` required)
 
 ```bash
 make release VERSION=<version> SIGNING_KEY=/path/to/release-key.pem SIGNING_KEY_ID=<key_id>
@@ -136,15 +152,15 @@ make release VERSION=<version> SIGNING_KEY=/path/to/release-key.pem SIGNING_KEY_
 - `dist/release/db-branch-rt-clickhouse_<version>_linux_arm64.tar.gz`
 - `dist/release/SHA256SUMS`
 
-At the end, `make release` prints the public key fingerprint `sha256:<hex>` (SHA-256 of the raw 32-byte public key). Record this fingerprint in the [公開鍵の指紋](#公開鍵の指紋) section above.
+At the end, `make release` prints the public key fingerprint `sha256:<hex>` (SHA-256 of the raw 32-byte public key). Verify it matches the [公開鍵の指紋](#公開鍵の指紋) section and `packaging/runtime-signing-key.sha256`.
 
-### 3. Publish the GitHub Release
+#### 3. Publish the GitHub Release manually
 
 Attach the two `.tar.gz` archives and `SHA256SUMS` to a non-draft, non-prerelease GitHub Release whose tag matches `v<version>` (example):
 
 ```bash
 gh release create v<version> dist/release/* \
-  --title "v<version>" \
+  --title "v<version> (beta)" \
   --notes "Release v<version>"
 ```
 
@@ -155,7 +171,7 @@ sudo db-branch module install github.com/db-branch/db-branch-rt-clickhouse@v<ver
   --trust-key sha256:<fingerprint>
 ```
 
-### 4. Optional: Build the signed `.deb` package
+#### 4. Optional: Build the signed `.deb` package
 
 When distributing via `.deb` instead of `db-branch module install` (note: third parties and operators not using db-branch's APT repository should use `db-branch module install` above):
 
@@ -172,7 +188,7 @@ sudo install -d -m 0755 -o root -g root /etc/db-branch/trusted-keys
 sudo install -m 0644 -o root -g root <key_id>.pub /etc/db-branch/trusted-keys/<key_id>.pub
 ```
 
-### 5. Key compromise / rotation
+#### 5. Key compromise / rotation
 
 If a signing key is leaked or suspected compromised:
 
