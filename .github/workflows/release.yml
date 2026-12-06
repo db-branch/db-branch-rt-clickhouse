@@ -1,0 +1,236 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Verify tag format, main ancestry, and version consistency
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          if [ "$tag" = "$version" ]; then
+            echo "error: tag '$tag' must start with 'v'" >&2
+            exit 1
+          fi
+          pre_id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver_re="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${pre_id}(\.${pre_id})*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+          if [ "${#version}" -gt 64 ] || ! printf '%s\n' "$version" | LC_ALL=C grep -Eq -- "$semver_re"; then
+            echo "error: tag '$tag' is not valid vSemVer 2.0.0" >&2
+            exit 1
+          fi
+
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "error: tag $tag ($GITHUB_SHA) is not an ancestor of origin/main; refusing to release" >&2
+            exit 1
+          fi
+
+          python3 - "$version" <<'PY'
+          import re, sys
+
+          version = sys.argv[1]
+
+          with open("Makefile", encoding="utf-8") as f:
+              for line in f:
+                  m = re.match(r"^\s*VERSION\s*(?:\?|:)?=\s*(.*)$", line)
+                  if m:
+                      val = re.sub(r"#.*$", "", m.group(1)).strip().strip("\"'")
+                      if val and val != "0.0.0" and val != version:
+                          sys.exit(f"error: tag version {version} does not match Makefile VERSION ({val})")
+                      break
+
+          with open("packaging/nfpm.yaml", encoding="utf-8") as f:
+              for line in f:
+                  m = re.match(r"^\s*version\s*:\s*(.*)$", line)
+                  if m:
+                      val = re.sub(r"(?:^|\s+)#.*$", "", m.group(1)).strip().strip("\"'")
+                      if val and val != "${VERSION}" and val != version:
+                          sys.exit(f"error: tag version {version} does not match packaging/nfpm.yaml version ({val})")
+                      break
+          PY
+
+          test -s packaging/runtime-signing-key.sha256 || {
+            echo "error: packaging/runtime-signing-key.sha256 is missing or empty" >&2
+            exit 1
+          }
+          want_fp="$(tr -d '[:space:]' < packaging/runtime-signing-key.sha256)"
+          if ! printf '%s\n' "$want_fp" | LC_ALL=C grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "error: packaging/runtime-signing-key.sha256 must be sha256:<64-hex>" >&2
+            exit 1
+          fi
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build and run tests
+        run: |
+          make build VERSION="${GITHUB_REF_NAME#v}"
+          make test
+          go vet -tags integration ./...
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      BIN_NAME: db-branch-rt-clickhouse
+      SIGNING_KEY_ID: db-branch-rt-2026-1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Verify tag is on main
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "error: tag $GITHUB_REF_NAME is not an ancestor of origin/main; refusing to release" >&2
+            exit 1
+          }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify signing key fingerprint and build signed release assets
+        env:
+          RUNTIME_SIGNING_KEY: ${{ secrets.RUNTIME_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+
+          if [ -z "$(printf '%s' "${RUNTIME_SIGNING_KEY:-}" | tr -d '[:space:]')" ]; then
+            echo "error: secret RUNTIME_SIGNING_KEY is not set in the release environment" >&2
+            exit 1
+          fi
+          test -s packaging/runtime-signing-key.sha256 || {
+            echo "error: packaging/runtime-signing-key.sha256 is missing or empty" >&2
+            exit 1
+          }
+          want_fp="$(tr -d '[:space:]' < packaging/runtime-signing-key.sha256)"
+
+          key_file="$RUNNER_TEMP/runtime-signing-key.pem"
+          pub_der="$RUNNER_TEMP/runtime-signing-key.pub.der"
+          cleanup() {
+            rm -f "$key_file" "$pub_der"
+          }
+          trap cleanup EXIT
+
+          umask 077
+          printf '%s\n' "$RUNTIME_SIGNING_KEY" | tr -d '\r' > "$key_file"
+          chmod 0600 "$key_file"
+
+          if ! openssl pkey -in "$key_file" -pubout -outform DER > "$pub_der" 2>/dev/null; then
+            echo "error: failed to derive public key from RUNTIME_SIGNING_KEY (invalid Ed25519 PEM?)" >&2
+            exit 1
+          fi
+          der_len=$(wc -c < "$pub_der" | tr -d '[:space:]')
+          if [ "$der_len" -ne 44 ]; then
+            echo "error: expected 44-byte Ed25519 SubjectPublicKeyInfo DER, got $der_len bytes" >&2
+            exit 1
+          fi
+          got_fp="sha256:$(tail -c 32 "$pub_der" | sha256sum | awk '{print $1}')"
+          if [ "$got_fp" != "$want_fp" ]; then
+            echo "error: signing key fingerprint $got_fp does not match pinned $want_fp" >&2
+            exit 1
+          fi
+          rm -f "$pub_der"
+
+          make release VERSION="$version" SIGNING_KEY="$key_file" SIGNING_KEY_ID="$SIGNING_KEY_ID"
+          rm -f "$key_file"
+
+          for arch in amd64 arm64; do
+            archive="dist/release/${BIN_NAME}_${version}_linux_${arch}.tar.gz"
+            test -s "$archive" || { echo "error: missing release archive $archive" >&2; exit 1; }
+            manifest="dist/stage-${arch}/manifest.json"
+            python3 - "$manifest" "$version" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              data = json.load(f)
+          got = data.get("module_version", "")
+          want = sys.argv[2]
+          if got != want:
+              sys.exit(f"error: {sys.argv[1]} module_version {got!r} != tag version {want!r}")
+          PY
+          done
+          test -s dist/release/SHA256SUMS || { echo "error: missing dist/release/SHA256SUMS" >&2; exit 1; }
+          (cd dist/release && sha256sum -c SHA256SUMS)
+      - name: Ensure temporary signing key is removed
+        if: always()
+        run: rm -f "$RUNNER_TEMP/runtime-signing-key.pem" "$RUNNER_TEMP/runtime-signing-key.pub.der"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          trap 'rm -f "$notes_file"' EXIT
+
+          python3 - "$version" "$GITHUB_REPOSITORY" "$BIN_NAME" "$SIGNING_KEY_ID" packaging/runtime-signing-key.sha256 "$notes_file" <<'PY'
+          import os
+          import re
+          import sys
+
+          version, repo, bin_name, key_id, fp_path, out_path = sys.argv[1:7]
+          with open(fp_path, encoding="utf-8") as f:
+              fp = f.read().strip()
+
+          body = ""
+          if os.path.isfile("CHANGELOG.md"):
+              with open("CHANGELOG.md", encoding="utf-8") as f:
+                  lines = f.read().splitlines()
+              pat = re.compile(rf"^##\s+(?:\[v?{re.escape(version)}\]|v?{re.escape(version)})(?:\s|$)")
+              collecting = False
+              buf = []
+              for line in lines:
+                  if not collecting:
+                      if pat.match(line):
+                          collecting = True
+                  else:
+                      if line.startswith("## "):
+                          break
+                      buf.append(line)
+              body = "\n".join(buf).strip()
+
+          if not body:
+              body = (
+                  f"Beta release `v{version}` of `{bin_name}` for [db-branch](https://github.com/db-branch/db-branch).\n\n"
+                  f"## Install\n\n"
+                  f"```bash\n"
+                  f"sudo db-branch module install github.com/{repo}@v{version} \\\n"
+                  f"  --trust-key {fp}\n"
+                  f"```\n\n"
+                  f"Verify the fingerprint against `README.md` before trusting `{key_id}`.\n\n"
+                  f"## Assets\n\n"
+                  f"- `{bin_name}_{version}_linux_amd64.tar.gz`, `{bin_name}_{version}_linux_arm64.tar.gz`: signed module archives (`{bin_name}`, `manifest.json`, `manifest.json.sig`, `runtimes.json`, `{key_id}.pub`)\n"
+                  f"- `SHA256SUMS`\n"
+              )
+
+          with open(out_path, "w", encoding="utf-8") as f:
+              f.write(body + "\n")
+          PY
+
+          gh release create "$tag" \
+            "dist/release/${BIN_NAME}_${version}_linux_amd64.tar.gz" \
+            "dist/release/${BIN_NAME}_${version}_linux_arm64.tar.gz" \
+            "dist/release/SHA256SUMS" \
+            --title "${tag} (beta)" \
+            --notes-file "$notes_file"
